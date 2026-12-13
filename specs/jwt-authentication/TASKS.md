@@ -3,6 +3,8 @@
 ## T1
 Configurar JWT Authentication no Program.cs
 
+**Status:** ✅ Concluída
+
 ### Objetivo
 Adicionar autenticação JWT Bearer na aplicação.
 
@@ -15,6 +17,8 @@ Adicionar autenticação JWT Bearer na aplicação.
 ## T2
 Criar JwtTokenService
 
+**Status:** ✅ Concluída
+
 ### Objetivo
 Gerar tokens JWT válidos contendo claims do usuário.
 
@@ -26,6 +30,8 @@ Gerar tokens JWT válidos contendo claims do usuário.
 
 ## T3
 Criar endpoint de login
+
+**Status:** ✅ Concluída
 
 ### Objetivo
 Permitir autenticação via email e senha
@@ -41,6 +47,8 @@ Permitir autenticação via email e senha
 ---
 
 ## T4
+
+**Status:** ✅ Concluída
 
 ### Objetivo
 Adicionar autorização nas rotas protegidas

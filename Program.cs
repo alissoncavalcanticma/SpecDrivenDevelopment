@@ -1,11 +1,16 @@
 using System.Text;
 using ApiUsuarios.Data;
+using ApiUsuarios.DTOs;
 using ApiUsuarios.Models;
 using ApiUsuarios.Services;
 using ApiUsuarios.Settings;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.OpenApi;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -42,8 +47,51 @@ builder.Services.AddAuthorization();
 
 builder.Services.Configure<JwtSettings>(builder.Configuration.GetSection(JwtSettings.SectionName));
 builder.Services.AddSingleton<JwtTokenService>();
+builder.Services.AddSingleton<IPasswordHasher<Usuario>, PasswordHasher<Usuario>>();
+builder.Services.AddScoped<AuthService>();
 
-builder.Services.AddOpenApi();
+const string EsquemaBearer = "Bearer";
+
+builder.Services.AddOpenApi(options =>
+{
+    // Declara o esquema Bearer (JWT) no documento, habilitando o botão Authorize do Swagger UI.
+    options.AddDocumentTransformer((document, context, ct) =>
+    {
+        document.Components ??= new OpenApiComponents();
+        document.Components.SecuritySchemes ??= new Dictionary<string, IOpenApiSecurityScheme>();
+        document.Components.SecuritySchemes[EsquemaBearer] = new OpenApiSecurityScheme
+        {
+            Type = SecuritySchemeType.Http,
+            Scheme = "bearer",
+            BearerFormat = "JWT",
+            Description = "Informe o token obtido em POST /api/auth/login."
+        };
+
+        // Aplica o requisito somente às operações cujo endpoint exige autorização e não é anônimo.
+        var requisito = new OpenApiSecurityRequirement
+        {
+            [new OpenApiSecuritySchemeReference(EsquemaBearer, document)] = new List<string>()
+        };
+
+        foreach (var descricao in context.DescriptionGroups.SelectMany(g => g.Items))
+        {
+            var metadata = descricao.ActionDescriptor.EndpointMetadata;
+            var protegida = metadata.OfType<IAuthorizeData>().Any() && !metadata.OfType<IAllowAnonymous>().Any();
+            if (!protegida) continue;
+
+            var caminho = "/" + descricao.RelativePath;
+            if (document.Paths is null || !document.Paths.TryGetValue(caminho, out var itemCaminho)) continue;
+            if (descricao.HttpMethod is null) continue;
+            var metodo = new HttpMethod(descricao.HttpMethod);
+            if (itemCaminho.Operations is null || !itemCaminho.Operations.TryGetValue(metodo, out var operacao)) continue;
+
+            operacao.Security ??= new List<OpenApiSecurityRequirement>();
+            operacao.Security.Add(requisito);
+        }
+
+        return Task.CompletedTask;
+    });
+});
 
 var app = builder.Build();
 
@@ -58,10 +106,19 @@ if (app.Environment.IsDevelopment())
 
     if (!db.Usuarios.Any())
     {
+        var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher<Usuario>>();
+
+        static Usuario CriarSeed(IPasswordHasher<Usuario> hasher, string nome, string? email, string senha)
+        {
+            var usuario = new Usuario { Nome = nome, Email = email };
+            usuario.Senha = hasher.HashPassword(usuario, senha);
+            return usuario;
+        }
+
         db.Usuarios.AddRange(
-            new Usuario { Nome = "Ana Silva", Email = "ana.silva@email.com", Senha = "senha123" },
-            new Usuario { Nome = "Bruno Costa", Email = "bruno.costa@email.com", Senha = "senha456" },
-            new Usuario { Nome = "Carla Souza", Email = null, Senha = "senha789" }
+            CriarSeed(hasher, "Ana Silva", "ana.silva@email.com", "senha123"),
+            CriarSeed(hasher, "Bruno Costa", "bruno.costa@email.com", "senha456"),
+            CriarSeed(hasher, "Carla Souza", null, "senha789")
         );
         db.SaveChanges();
     }
@@ -74,6 +131,7 @@ if (app.Environment.IsDevelopment())
 app.MapGet("/usuarios", async (AppDbContext db) =>
     await db.Usuarios.ToListAsync())
     .WithName("GetUsuarios")
+    .RequireAuthorization()
     .WithTags("Usuarios");
 
 // GET /usuarios/{id}
@@ -82,10 +140,11 @@ app.MapGet("/usuarios/{id}", async (int id, AppDbContext db) =>
         ? Results.Ok(usuario)
         : Results.NotFound())
     .WithName("GetUsuarioById")
+    .RequireAuthorization()
     .WithTags("Usuarios");
 
 // POST /usuarios
-app.MapPost("/usuarios", async (Usuario usuario, AppDbContext db) =>
+app.MapPost("/usuarios", async (Usuario usuario, AppDbContext db, IPasswordHasher<Usuario> hasher) =>
 {
     if (string.IsNullOrWhiteSpace(usuario.Nome))
         return Results.BadRequest("O campo Nome é obrigatório.");
@@ -93,15 +152,17 @@ app.MapPost("/usuarios", async (Usuario usuario, AppDbContext db) =>
     if (string.IsNullOrWhiteSpace(usuario.Senha))
         return Results.BadRequest("O campo Senha é obrigatório.");
 
+    usuario.Senha = hasher.HashPassword(usuario, usuario.Senha);
     db.Usuarios.Add(usuario);
     await db.SaveChangesAsync();
     return Results.Created($"/usuarios/{usuario.Id}", usuario);
 })
 .WithName("CreateUsuario")
+.RequireAuthorization()
 .WithTags("Usuarios");
 
 // PUT /usuarios/{id}
-app.MapPut("/usuarios/{id}", async (int id, Usuario input, AppDbContext db) =>
+app.MapPut("/usuarios/{id}", async (int id, Usuario input, AppDbContext db, IPasswordHasher<Usuario> hasher) =>
 {
     if (string.IsNullOrWhiteSpace(input.Nome))
         return Results.BadRequest("O campo Nome é obrigatório.");
@@ -114,12 +175,13 @@ app.MapPut("/usuarios/{id}", async (int id, Usuario input, AppDbContext db) =>
 
     usuario.Nome = input.Nome;
     usuario.Email = input.Email;
-    usuario.Senha = input.Senha;
+    usuario.Senha = hasher.HashPassword(usuario, input.Senha);
 
     await db.SaveChangesAsync();
     return Results.Ok(usuario);
 })
 .WithName("UpdateUsuario")
+.RequireAuthorization()
 .WithTags("Usuarios");
 
 // DELETE /usuarios/{id}
@@ -133,6 +195,23 @@ app.MapDelete("/usuarios/{id}", async (int id, AppDbContext db) =>
     return Results.NoContent();
 })
 .WithName("DeleteUsuario")
+.RequireAuthorization()
 .WithTags("Usuarios");
+
+// POST /api/auth/login
+app.MapPost("/api/auth/login", async (LoginRequestDTO request, AuthService authService, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Email))
+        return Results.BadRequest("O campo Email é obrigatório.");
+
+    if (string.IsNullOrWhiteSpace(request.Senha))
+        return Results.BadRequest("O campo Senha é obrigatório.");
+
+    var resposta = await authService.LoginAsync(request, ct);
+    return resposta is null ? Results.Unauthorized() : Results.Ok(resposta);
+})
+.WithName("Login")
+.WithTags("Auth")
+.AllowAnonymous();
 
 app.Run();
